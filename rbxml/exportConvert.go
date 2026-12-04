@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
-	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,11 +23,31 @@ func unixToDate(date int, options ExportOptions) string {
 }
 
 func pathToURI(path string) string {
-	// this is a jank fix, replace with something more robust?
-	uriPath := filepath.ToSlash(path)
-	uriPath = url.PathEscape(uriPath)
-	uriPath = strings.ReplaceAll(uriPath, "%2F", "/") // keep slashes
-	return "file://localhost/" + uriPath
+	cleaned := filepath.ToSlash(filepath.Clean(path))
+	cleaned = strings.TrimPrefix(cleaned, "/")
+
+	parts := strings.Split(cleaned, "/")
+	for i, part := range parts {
+		parts[i] = url.PathEscape(part)
+	}
+	encodedPath := strings.Join(parts, "/")
+
+	uri := "file://localhost/" + encodedPath
+	if len(uri) > 255 {
+		ext := filepath.Ext(cleaned)
+		filename := filepath.Base(cleaned)
+		prefix := "file://localhost/Contents/Music/"
+		maxFilenameLen := 255 - len(prefix) - len(ext)
+		if maxFilenameLen > 5 {
+			nameNoExt := strings.TrimSuffix(filename, ext)
+			if len(nameNoExt) > maxFilenameLen {
+				nameNoExt = nameNoExt[:maxFilenameLen]
+			}
+			return prefix + url.PathEscape(nameNoExt+ext)
+		}
+	}
+
+	return uri
 }
 
 func exportConvertTonality(key int) (string, error) {
@@ -81,7 +101,7 @@ func exportConvertTonality(key int) (string, error) {
 	case 23:
 		return "7A", nil
 	}
-	return "", fmt.Errorf("tonality '%d' is outside the accepted range", key)
+	return "", nil // Fallback to empty string for unknown/invalid key
 }
 
 func exportConvertRating(rating int) (int32, error) {
@@ -99,7 +119,13 @@ func exportConvertRating(rating int) (int32, error) {
 	case 100:
 		return 255, nil
 	}
-	return -1, fmt.Errorf("NoMatchError: rating %d did not match convention. Must be 0, 20, 40, 60, 80, or 100", rating)
+	if rating > 0 && rating <= 5 {
+		return int32(rating * 51), nil
+	}
+	if rating > 0 && rating <= 255 {
+		return int32(rating), nil
+	}
+	return 0, nil // Fallback to 0 rating
 }
 
 func exportConvertPositionMarks(song *lib.Song) []positionMark {
@@ -163,60 +189,65 @@ func exportConvertGrid(song *lib.Song) []tempo {
 	return tempos
 }
 
-func exportConvertSubPlaylists(playlist lib.Playlist) []node {
-	var nodes []node
+func exportConvertSubPlaylists(playlist lib.Playlist) node {
+	// If playlist has sub-playlists, it must be represented as a Folder node (Type 0)
+	if len(playlist.SubPlaylists) > 0 {
+		var children []node
 
-	// add playlist node containing tracks
-	if playlist.Songs != nil {
-		var tracks []nodeTrack
-		for _, id := range playlist.Songs {
-			tracks = append(tracks, nodeTrack{Id: int32(id)})
-		}
-		nodes = append(nodes, node{
-			NodeType: 1,
-			Name:     playlist.Name,
-			Entries:  int32(len(playlist.Songs)),
-			Tracks:   &tracks,
-		})
-	}
-
-	// add folder node containing sub-playlists
-	if playlist.SubPlaylists != nil {
-		var subNodes []node
-		// add sub-playlist nodes recursively
-		for _, playlist := range playlist.SubPlaylists {
-			subNodes = slices.Concat(subNodes, exportConvertSubPlaylists(playlist))
-		}
-		// add '_folder' to playlist name if it contains songs
-		// to differentiate it from the actual playlist
-		var name string
-		if playlist.Songs != nil {
-			name = playlist.Name + "_folder"
-		} else {
-			name = playlist.Name
+		// If it ALSO has direct songs, place a Playlist node (Type 1) inside this Folder node
+		if len(playlist.Songs) > 0 {
+			var tracks []nodeTrack
+			for _, id := range playlist.Songs {
+				tracks = append(tracks, nodeTrack{Key: strconv.Itoa(id)})
+			}
+			children = append(children, node{
+				NodeType: 1,
+				Name:     playlist.Name,
+				Entries:  int32(len(playlist.Songs)),
+				KeyType:  0,
+				Tracks:   &tracks,
+			})
 		}
 
-		nodes = append(nodes, node{
+		// Convert and append all sub-playlists as child nodes inside this Folder node
+		for _, sub := range playlist.SubPlaylists {
+			children = append(children, exportConvertSubPlaylists(sub))
+		}
+
+		return node{
 			NodeType: 0,
-			Name:     name,
-			Count:    int32(len(playlist.SubPlaylists)),
-			Nodes:    &subNodes,
-		})
+			Name:     playlist.Name,
+			Count:    int32(len(children)),
+			KeyType:  0,
+			Nodes:    &children,
+		}
 	}
 
-	return nodes
+	// Simple playlist with no sub-playlists (Type 1)
+	var tracks []nodeTrack
+	for _, id := range playlist.Songs {
+		tracks = append(tracks, nodeTrack{Key: strconv.Itoa(id)})
+	}
+	return node{
+		NodeType: 1,
+		Name:     playlist.Name,
+		Entries:  int32(len(playlist.Songs)),
+		KeyType:  0,
+		Tracks:   &tracks,
+	}
 }
 
 func exportConvertPlaylist(library *lib.Library) node {
 	var nodes []node
 	for _, playlist := range library.Playlists {
-		nodes = slices.Concat(nodes, exportConvertSubPlaylists(playlist))
+		nodes = append(nodes, exportConvertSubPlaylists(playlist))
 	}
 
 	return node{
 		NodeType: 0,
 		Name:     "ROOT",
-		Count:    int32(len(library.Playlists)),
+		Count:    int32(len(nodes)),
+		KeyType:  0,
 		Nodes:    &nodes,
 	}
 }
@@ -226,17 +257,25 @@ func exportConvertSong(library *lib.Library, options ExportOptions) ([]track, er
 	for _, song := range library.Songs {
 		rating, err := exportConvertRating(song.Rating)
 		if err != nil {
-			return nil, fmt.Errorf("error converting song rating: %v", err)
+			return nil, fmt.Errorf("error converting song rating: %w", err)
 		}
 		path := pathToURI(song.Path)
 		tonality, err := exportConvertTonality(song.Key)
 		if err != nil {
-			return nil, fmt.Errorf("error converting song tonality: %v", err)
+			return nil, fmt.Errorf("error converting song tonality: %w", err)
 		}
 		positionMarks := exportConvertPositionMarks(&song)
 		tempos := exportConvertGrid(&song)
+
+		bpm := float64(song.Bpm)
+		if bpm <= 0 && song.BpmAnalyzed > 0 {
+			bpm = song.BpmAnalyzed
+		} else if bpm <= 0 && len(song.Grid) > 0 && song.Grid[0].Bpm > 0 {
+			bpm = song.Grid[0].Bpm
+		}
+
 		tracks = append(tracks, track{
-			TrackId:      song.SongID,
+			TrackId:      new(song.SongID),
 			Name:         song.Title,
 			Artist:       song.Artist,
 			Composer:     song.Composer,
@@ -248,7 +287,7 @@ func exportConvertSong(library *lib.Library, options ExportOptions) ([]track, er
 			TotalTime:    float64(song.Length), // make sure this is rounded?
 			TrackNumber:  int32(song.TrackNumber),
 			Year:         int32(song.Year),
-			AverageBpm:   float64(song.Bpm),
+			AverageBpm:   bpm,
 			DateModified: unixToDate(song.DateModified, options),
 			DateAdded:    unixToDate(song.DateAdded, options),
 			BitRate:      int32(song.Bitrate),

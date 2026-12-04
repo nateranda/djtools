@@ -4,60 +4,63 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
-	"slices"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/nateranda/djtools/lib"
+	"github.com/nateranda/djtools/musicalkey"
 )
 
 func importConvert(djPlaylists *djPlaylists) (lib.Library, error) {
 	var library lib.Library
-	var err error
-	library.Songs, err = importConvertSong(djPlaylists)
+	refs, err := importReferences(djPlaylists)
 	if err != nil {
 		return lib.Library{}, err
 	}
-	library.Playlists = importConvertPlaylists(djPlaylists)
+	library.Songs, err = importConvertSong(djPlaylists, refs.songIDs)
+	if err != nil {
+		return lib.Library{}, err
+	}
+	library.Playlists, err = importConvertPlaylists(djPlaylists, refs)
+	if err != nil {
+		return lib.Library{}, err
+	}
 
 	return library, nil
 }
 
-func importConvertSong(djPlaylists *djPlaylists) ([]lib.Song, error) {
+func importConvertSong(djPlaylists *djPlaylists, songIDs []int) ([]lib.Song, error) {
 	var songs []lib.Song
-	for _, track := range djPlaylists.Collection.Tracks {
+	for i, track := range djPlaylists.Collection.Tracks {
 		dateModified, err := dateToUnix(track.DateModified)
 		if err != nil {
-			return nil, fmt.Errorf("error converting song: %v", err)
+			return nil, fmt.Errorf("error converting song: %w", err)
 		}
 		dateAdded, err := dateToUnix(track.DateAdded)
 		if err != nil {
-			return nil, fmt.Errorf("error converting song: %v", err)
+			return nil, fmt.Errorf("error converting song: %w", err)
 		}
 		lastPlayed, err := dateToUnix(track.LastPlayed)
 		if err != nil {
-			return nil, fmt.Errorf("error converting song: %v", err)
+			return nil, fmt.Errorf("error converting song: %w", err)
 		}
 		rating, err := importConvertRating(track.Rating)
 		if err != nil {
-			return nil, fmt.Errorf("error converting song: %v", err)
+			return nil, fmt.Errorf("error converting song: %w", err)
 		}
 		path, err := uriToPath(track.Location)
 		if err != nil {
-			return nil, fmt.Errorf("error converting song: %v", err)
+			return nil, fmt.Errorf("error converting song: %w", err)
 		}
 		key, err := tonalityToInt(track.Tonality)
 		if err != nil {
-			return nil, fmt.Errorf("error converting song: %v", err)
-		}
-		var corrupt bool
-		if track.AverageBpm == 0 {
-			corrupt = true
+			return nil, fmt.Errorf("error converting song: %w", err)
 		}
 		markers := importConvertGrid(track)
 		cues, loops := importConvertCuesLoops(track)
 		song := lib.Song{
-			SongID:       track.TrackId,
+			SongID:       songIDs[i],
 			Title:        track.Name,
 			Artist:       track.Artist,
 			Composer:     track.Composer,
@@ -87,55 +90,62 @@ func importConvertSong(djPlaylists *djPlaylists) ([]lib.Song, error) {
 			Grid:         markers,
 			Cues:         cues,
 			Loops:        loops,
-			Corrupt:      corrupt,
 		}
 		songs = append(songs, song)
 	}
 	return songs, nil
 }
 
-func importConvertPlaylists(djPlaylists *djPlaylists) []lib.Playlist {
+func importConvertPlaylists(djPlaylists *djPlaylists, refs trackReferences) ([]lib.Playlist, error) {
 	if djPlaylists.Playlists.Node.Nodes == nil {
-		return nil
+		return nil, nil
 	}
 
 	var id int = 1 // playlists don't have ids, so they will be assigned incrementally
 
-	playlists, _ := importConvertSubPlaylists(djPlaylists.Playlists.Node.Nodes, &id)
-	return playlists
+	return importConvertSubPlaylists(djPlaylists.Playlists.Node.Nodes, &id, refs)
 }
 
-func importConvertSubPlaylists(rbPlaylists *[]node, id *int) ([]lib.Playlist, []int) {
+func importConvertSubPlaylists(rbPlaylists *[]node, id *int, refs trackReferences) ([]lib.Playlist, error) {
 	var playlists []lib.Playlist
-	var subSongs []int
 	for _, node := range *rbPlaylists {
+		if node.NodeType != 0 && node.NodeType != 1 {
+			return nil, fmt.Errorf("playlist %q has unsupported node type %d", node.Name, node.NodeType)
+		}
+		if node.NodeType == 1 && node.KeyType != 0 && node.KeyType != 1 {
+			return nil, fmt.Errorf("playlist %q has unsupported key type %d", node.Name, node.KeyType)
+		}
 		playlist := lib.Playlist{
 			PlaylistID: *id,
 			Name:       node.Name,
 		}
 		*id++ // increment id
 
-		// populate songs if any
+		// populate direct songs if any
 		if node.Tracks != nil {
 			var songs []int
 			for _, track := range *node.Tracks {
-				songs = append(songs, int(track.Id))
-				subSongs = append(subSongs, int(track.Id))
+				songID, err := refs.resolve(node.KeyType, track.Key)
+				if err != nil {
+					return nil, fmt.Errorf("playlist %q: %w", node.Name, err)
+				}
+				songs = append(songs, songID)
 			}
 			playlist.Songs = songs
 		}
 
-		// populate playlists if any
+		// populate sub-playlists if any (do not concatenate into parent playlist)
 		if node.Nodes != nil {
-			var subPlaylistSongs []int
-			playlist.SubPlaylists, subPlaylistSongs = importConvertSubPlaylists(node.Nodes, id)
-			playlist.Songs = slices.Concat(playlist.Songs, subPlaylistSongs)
-			subSongs = slices.Concat(subSongs, subPlaylistSongs)
+			var err error
+			playlist.SubPlaylists, err = importConvertSubPlaylists(node.Nodes, id, refs)
+			if err != nil {
+				return nil, err
+			}
 		}
 		playlists = append(playlists, playlist)
 	}
 
-	return playlists, subSongs
+	return playlists, nil
 }
 
 func importConvertGrid(track track) []lib.Marker {
@@ -185,81 +195,52 @@ func dateToUnix(date string) (int, error) {
 	}
 	t, err := time.Parse("2006-01-02", date)
 	if err != nil {
-		return 0, fmt.Errorf("error converting date to Unix timestamp: %v", err)
+		return 0, fmt.Errorf("error converting date to Unix timestamp: %w", err)
 	}
 	return int(t.Unix()), nil
 }
 
 func uriToPath(uri string) (string, error) {
-	// Parse the URI
-	parsedURI, err := url.Parse(uri)
+	u, err := url.Parse(uri)
 	if err != nil {
-		return "", fmt.Errorf("error converting URI to filepath: %v", err)
+		return "", fmt.Errorf("error converting URI to filepath: %w", err)
 	}
-
-	// Ensure the scheme is "file"
-	if parsedURI.Scheme != "file" {
-		return "", fmt.Errorf("error converting URI to filepath: %v", err)
+	if !strings.EqualFold(u.Scheme, "file") || u.Opaque != "" {
+		return "", fmt.Errorf("location must be an absolute file URI")
 	}
-
-	// Decode the path to handle any escaped characters
-	path := parsedURI.Path
-	path = strings.ReplaceAll(path, "/", string(filepath.Separator)) // Adjust for OS-specific separators
+	if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+		return "", fmt.Errorf("remote file URI authorities are unsupported")
+	}
+	if u.User != nil || u.RawQuery != "" || u.ForceQuery || strings.Contains(uri, "#") {
+		return "", fmt.Errorf("file URI must not contain credentials, a query, or a fragment")
+	}
+	// URL.Path is already decoded. A second unescape would alter literal percent sequences.
+	path := u.Path
+	if strings.ContainsRune(path, 0) {
+		return "", fmt.Errorf("file URI contains a null byte")
+	}
+	if runtime.GOOS == "windows" {
+		if len(path) < 4 || path[0] != '/' || path[2] != ':' || path[3] != '/' || strings.Contains(path, `\`) {
+			return "", fmt.Errorf("file URI must identify an absolute native drive path")
+		}
+		path = path[1:]
+	}
+	path = filepath.FromSlash(path)
+	if !filepath.IsAbs(path) {
+		return "", fmt.Errorf("file URI must identify an absolute native path")
+	}
 	return path, nil
 }
 
 func tonalityToInt(tonality string) (int, error) {
-	switch tonality {
-	case "8B":
-		return 0, nil
-	case "8A":
-		return 1, nil
-	case "9B":
-		return 2, nil
-	case "9A":
-		return 3, nil
-	case "10B":
-		return 4, nil
-	case "10A":
-		return 5, nil
-	case "11B":
-		return 6, nil
-	case "11A":
-		return 7, nil
-	case "12B":
-		return 8, nil
-	case "12A":
-		return 9, nil
-	case "1B":
-		return 10, nil
-	case "1A":
-		return 11, nil
-	case "2B":
-		return 12, nil
-	case "2A":
-		return 13, nil
-	case "3B":
-		return 14, nil
-	case "3A":
-		return 15, nil
-	case "4B":
-		return 16, nil
-	case "4A":
-		return 17, nil
-	case "5B":
-		return 18, nil
-	case "5A":
-		return 19, nil
-	case "6B":
-		return 20, nil
-	case "6A":
-		return 21, nil
-	case "7B":
-		return 22, nil
-	case "7A":
-		return 23, nil
+	if strings.TrimSpace(tonality) == "" {
+		return musicalkey.None, nil
 	}
-	return -1, fmt.Errorf("tonality '%s' is outside the accepted range", tonality)
+	key, err := musicalkey.Parse(tonality)
+	if err != nil {
+		return 0, fmt.Errorf("converting tonality: %w", err)
+	}
+	return int(key), nil
 }
 
 func importConvertRating(rating int32) (int, error) {
@@ -277,5 +258,11 @@ func importConvertRating(rating int32) (int, error) {
 	case 255:
 		return 100, nil
 	}
-	return -1, fmt.Errorf("NoMatchError: rating %d did not match convention. Must be 0, 51, 102, 153, 204, or 255", rating)
+	if rating >= 1 && rating <= 5 {
+		return int(rating * 20), nil
+	}
+	if rating > 0 && rating <= 100 {
+		return int(rating), nil
+	}
+	return 0, nil
 }

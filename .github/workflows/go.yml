@@ -3,7 +3,11 @@
 
 name: Go
 
+permissions:
+  contents: read
+
 on:
+  workflow_dispatch:
   push:
     branches: [ "main" ]
   pull_request:
@@ -14,15 +18,38 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
 
     - name: Set up Go
-      uses: actions/setup-go@v4
+      uses: actions/setup-go@v7
       with:
-        go-version: '1.24.2'
+        go-version-file: go.mod
+
+    - name: Module hygiene
+      run: go mod tidy -diff
 
     - name: Build
       run: go build -v ./...
 
     - name: Test
       run: go test -v ./...
+
+    - name: Vet
+      run: go vet ./...
+
+  native-rekordbox-import:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+    - uses: actions/checkout@v7
+    - uses: actions/setup-go@v7
+      with:
+        go-version-file: go.mod
+    - name: Verify native Rekordbox file imports
+      run: go test ./rbxml -count=1 -run '^Test(Import(PreservesUnanalyzedTracksAndModificationDate|RejectsNonlocalAndInvalidLocations|ResolvesLocalFileAuthorities|MusicalKeyFidelity|ResolvesLocationPlaylistReferences|AssignsMissingTrackIDsWithoutChangingDocument|RejectsInvalidPlaylistReferences|PreservesRepeatedLocationsWithIDReferences)|DocumentMaintainsTracksWithoutSourceIDs)$'
+
+    - name: Verify native saved positions and tempo grids
+      run: go test ./engine -count=1 -run '^TestEncode(SavedMarkers|TempoGrid)'
