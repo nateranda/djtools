@@ -43,8 +43,8 @@ go vet ./...
 
 ## Boundaries
 
-- **Always:** Verify `go test ./...` and `go vet ./...` pass before committing code.
-- **Always:** Update test files and maintain 90% code coverage whenever code changes affect runtime execution results (excluding `scripts/`).
+- Run affected Go tests and vet checks. Use `go test ./...` and `go vet ./...` when the full scope applies.
+- For executable behavior changes, add or update meaningful behavioral tests and apply the coverage scope and metrics in the `programming` skill.
 - **Always:** Automatically record all new user instructions in the most appropriate `AGENTS.md` file without requiring the user to ask.
 - **Ask First:** Before modifying existing `lib.Library` public API fields if it breaks backwards compatibility with callers.
 - **Never:** Hardcode absolute file paths in tests or code; use `t.TempDir()` or relative fixture paths.
